@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Threading;
@@ -79,6 +80,9 @@ namespace SP_CopyFromRSN.UI
         public ObservableCollection<LinkCopyEntry> Links { get; } = new ObservableCollection<LinkCopyEntry>();
         public ObservableCollection<string> RunTimes { get; } = new ObservableCollection<string>();
         public ObservableCollection<WeekDayOption> WeekDayOptions { get; } = new ObservableCollection<WeekDayOption>();
+
+        /// <summary>Номер версии add-in из AssemblyVersion (например «v1.1.7»).</summary>
+        public string AppVersionLabel { get; } = ResolveAppVersionLabel();
 
         public string ProfileName
         {
@@ -1134,6 +1138,26 @@ namespace SP_CopyFromRSN.UI
             BrowseLinkNewPathCommand.NotifyCanExecuteChanged();
             CopyStatusCommand.NotifyCanExecuteChanged();
             OpenLogsFolderCommand.NotifyCanExecuteChanged();
+        }
+
+        private static string ResolveAppVersionLabel()
+        {
+            try
+            {
+                Version? version = Assembly.GetExecutingAssembly().GetName().Version;
+                if (version == null)
+                    return "v?";
+
+                // AssemblyVersion «1.1.7» → Version(1,1,7,0); хвост .0 не показываем.
+                if (version.Revision <= 0 && version.Build >= 0)
+                    return "v" + version.Major + "." + version.Minor + "." + version.Build;
+
+                return "v" + version.ToString();
+            }
+            catch
+            {
+                return "v?";
+            }
         }
     }
 }

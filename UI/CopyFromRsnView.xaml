@@ -99,13 +99,22 @@
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
                     <Label Content="Копирование моделей с RSN"
                            FontFamily="Bahnschrift" FontSize="15"
                            Foreground="#FFF1F1F1"
                            HorizontalContentAlignment="Center"
                            VerticalContentAlignment="Center"/>
-                    <Button Grid.Column="1" Content="X" Width="30" Height="20" Margin="0,5,10,5"
+                    <TextBlock Grid.Column="1"
+                               Text="{Binding AppVersionLabel}"
+                               FontFamily="Bahnschrift"
+                               FontSize="12"
+                               Foreground="#CCF1F1F1"
+                               VerticalAlignment="Center"
+                               Margin="0,0,8,0"
+                               ToolTip="Версия плагина"/>
+                    <Button Grid.Column="2" Content="X" Width="30" Height="20" Margin="0,5,10,5"
                             Click="CloseButton_Click" Background="Transparent"
                             BorderThickness="0" Foreground="#FFF1F1F1" FontWeight="Bold"/>
                 </Grid>

@@ -184,8 +184,8 @@ namespace SP_CopyFromRSN.Services
             if (!profile.LocalDownloadFolder.EndsWith("\\", StringComparison.Ordinal))
                 profile.LocalDownloadFolder += "\\";
 
-            if (string.IsNullOrWhiteSpace(profile.TargetServer))
-                profile.TargetServer = profile.SourceServer ?? string.Empty;
+            // TargetServer намеренно не подставляем из SourceServer:
+            // пустой целевой сервер должен оставаться пустым (RSN→файл или валидация).
 
             return profile;
         }
