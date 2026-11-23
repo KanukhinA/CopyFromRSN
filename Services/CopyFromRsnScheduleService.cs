@@ -100,8 +100,10 @@ namespace SP_CopyFromRSN.Services
                     ? profilesToRun
                     : new[] { scheduleProfile };
 
-            string message = "Запуск по расписанию " + due.Value.ToString("yyyy-MM-dd HH:mm") +
-                             " (время компьютера).";
+            string message =
+                "SP CopyFromRSN " + CopyFromRsnService.GetPluginVersionLabel() +
+                ". Запуск по расписанию " + due.Value.ToString("yyyy-MM-dd HH:mm") +
+                " (время компьютера).";
             if (batch.Count > 1)
                 message += " Активных конфигураций: " + batch.Count + ".";
 

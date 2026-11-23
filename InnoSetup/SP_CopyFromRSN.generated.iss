@@ -1,5 +1,5 @@
 ﻿#define MyAppName      "SP CopyFromRSN"
-#define MyAppVersion   "1.1.8"
+#define MyAppVersion   "1.1.9"
 #define MyAppPublisher "SmartProject"
 
 [Setup]

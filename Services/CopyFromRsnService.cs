@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using Autodesk.Revit.ApplicationServices;
 using Autodesk.Revit.DB;
@@ -29,10 +30,14 @@ namespace SP_CopyFromRSN.Services
         {
             Directory.CreateDirectory(_profile.LocalDownloadFolder);
             DeleteOldLogs();
+            Log(
+                "SP CopyFromRSN " + GetPluginVersionLabel() +
+                ", Revit " + _application.VersionNumber +
+                ", профиль «" + _profile.Name + "».");
             ValidateSettings();
 
             List<ModelCopyRow> models = BuildModelRows();
-            RunPreflightChecks(models);
+            RunPreflightChecks();
 
             List<string> skippedModels;
             List<string> consoleErrors;
@@ -655,7 +660,6 @@ namespace SP_CopyFromRSN.Services
                 document = _application.OpenDocumentFile(localModelPath, normalOptions);
 
                 EnsureTargetDirectoryExists(targetPath);
-                EnsureRsnTargetFolderExists(targetPath);
                 ModelPath targetModelPath =
                     ModelPathUtils.ConvertUserVisiblePathToModelPath(targetPath);
 
@@ -889,31 +893,17 @@ namespace SP_CopyFromRSN.Services
         }
 
         /// <summary>
-        /// Предварительные проверки до долгой загрузки моделей:
-        /// сервер, source exists, длина имени, диск, lock, версия tool.
+        /// Локальные предварительные проверки до долгой загрузки моделей:
+        /// версия RevitServerTool, место на диске.
+        /// (Admin REST не используется — внешним специалистам он обычно недоступен.)
         /// </summary>
-        private void RunPreflightChecks(List<ModelCopyRow> models)
+        private void RunPreflightChecks()
         {
             Log("Предварительные проверки...");
-            string year = _application.VersionNumber;
             var blockers = new List<string>();
 
             CheckRevitServerToolVersion(blockers);
             CheckLocalDiskSpace(blockers);
-
-            var serverCache =
-                new Dictionary<string, RsnAdminRestClient.RestResult<RsnAdminRestClient.ServerProperties>>(
-                    StringComparer.OrdinalIgnoreCase);
-
-            foreach (ModelCopyRow model in models)
-            {
-                if (!model.IsFileSystemSource)
-                    PreflightSourceModel(model, year, serverCache, blockers);
-
-                string targetPath = ResolveTargetPath(model.TargetPath);
-                if (!IsFileSystemPath(targetPath))
-                    PreflightTargetModel(model, targetPath, year, serverCache, blockers);
-            }
 
             if (blockers.Count == 0)
             {
@@ -989,187 +979,6 @@ namespace SP_CopyFromRSN.Services
             {
                 Log("Не удалось проверить локальный диск: " + ex.Message, true);
             }
-        }
-
-        private void PreflightSourceModel(
-            ModelCopyRow model,
-            string year,
-            Dictionary<string, RsnAdminRestClient.RestResult<RsnAdminRestClient.ServerProperties>> serverCache,
-            List<string> blockers)
-        {
-            string server = model.SourceServer;
-            EnsureServerReachable(server, year, serverCache, blockers);
-
-            string relative = NormalizeRelativeRsnPath(model.ResolvedSourcePath);
-            SplitRelativeModelPath(relative, out string folder, out string fileName);
-
-            RsnAdminRestClient.RestResult<RsnAdminRestClient.ModelInfo?> found =
-                RsnAdminRestClient.TryFindModelInFolder(server, year, folder, fileName);
-
-            if (!found.Success)
-            {
-                if (found.Kind == RsnAdminRestClient.AccessKind.Unauthorized)
-                {
-                    blockers.Add(
-                        "Нет прав на чтение исходной модели " + model.ModelName +
-                        " на сервере " + server + ".");
-                }
-                else if (found.Kind == RsnAdminRestClient.AccessKind.Unavailable)
-                {
-                    // Уже добавлено EnsureServerReachable или warning-only если кэш не сработал
-                    Log("Preflight source: " + found.Error, true);
-                }
-                else
-                {
-                    Log("Не удалось проверить исходную модель " + model.ModelName +
-                        " на RSN: " + found.Error, true);
-                }
-
-                return;
-            }
-
-            if (found.Kind == RsnAdminRestClient.AccessKind.NotFound || found.Value == null)
-            {
-                blockers.Add(
-                    "На RSN нет исходного файла " +
-                    RsnAdminRestClient.FormatRsnPath(server, relative) + ".");
-            }
-        }
-
-        private void PreflightTargetModel(
-            ModelCopyRow model,
-            string targetPath,
-            string year,
-            Dictionary<string, RsnAdminRestClient.RestResult<RsnAdminRestClient.ServerProperties>> serverCache,
-            List<string> blockers)
-        {
-            if (!CopyFromRsnCsvIO.TrySplitRsnPath(targetPath, out string server, out string relativePath))
-                return;
-
-            EnsureServerReachable(server, year, serverCache, blockers);
-
-            string relative = NormalizeRelativeRsnPath(relativePath);
-            SplitRelativeModelPath(relative, out string folder, out string fileName);
-
-            if (serverCache.TryGetValue(server, out var propsResult) &&
-                propsResult.Success &&
-                propsResult.Value != null)
-            {
-                int maxName = propsResult.Value.MaximumModelNameLength;
-                int maxPath = propsResult.Value.MaximumFolderPathLength;
-                if (maxName > 0 && fileName.Length > maxName)
-                {
-                    blockers.Add(
-                        "Имя целевого файла «" + fileName + "» — " + fileName.Length +
-                        " символов, лимит сервера " + server + " — " + maxName + ".");
-                }
-
-                if (maxPath > 0 && folder.Length > maxPath)
-                {
-                    blockers.Add(
-                        "Путь целевой папки «" + folder + "» — " + folder.Length +
-                        " символов, лимит сервера " + server + " — " + maxPath + ".");
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(folder))
-            {
-                var contents = RsnAdminRestClient.TryGetFolderContents(server, year, folder);
-                if (!contents.Success)
-                {
-                    if (contents.Kind == RsnAdminRestClient.AccessKind.Unauthorized)
-                    {
-                        blockers.Add(
-                            "Нет прав на запись/чтение целевой папки " +
-                            RsnAdminRestClient.FormatRsnPath(server, folder) + ".");
-                    }
-                    else if (contents.Kind == RsnAdminRestClient.AccessKind.NotFound)
-                    {
-                        blockers.Add(
-                            "На целевом Revit Server отсутствует папка " +
-                            RsnAdminRestClient.FormatRsnPath(server, folder) +
-                            " (файл: " + fileName + ").");
-                    }
-                    else
-                    {
-                        Log("Не удалось проверить целевую папку для " + model.ModelName +
-                            ": " + contents.Error, true);
-                    }
-
-                    return;
-                }
-
-                if (contents.Value?.DriveFreeSpace is long free && free >= 0 && free < 500L * 1024 * 1024)
-                {
-                    blockers.Add(
-                        "На сервере " + server + " мало места: свободно " +
-                        FormatBytes(free) + " (папка " + folder + ").");
-                }
-
-                RsnAdminRestClient.ModelInfo? existing = contents.Value?.Models.FirstOrDefault(m =>
-                    string.Equals(m.Name, fileName, StringComparison.OrdinalIgnoreCase));
-                if (existing != null &&
-                    (existing.LockState != 0 || existing.LockUserNames.Count > 0))
-                {
-                    string users = existing.LockUserNames.Count > 0
-                        ? string.Join(", ", existing.LockUserNames.Distinct())
-                        : "неизвестный пользователь";
-                    blockers.Add(
-                        "Целевая модель " +
-                        RsnAdminRestClient.FormatRsnPath(server, relative) +
-                        " заблокирована (" + users + ").");
-                }
-            }
-        }
-
-        private void EnsureServerReachable(
-            string server,
-            string year,
-            Dictionary<string, RsnAdminRestClient.RestResult<RsnAdminRestClient.ServerProperties>> cache,
-            List<string> blockers)
-        {
-            if (string.IsNullOrWhiteSpace(server))
-                return;
-
-            if (!cache.TryGetValue(server, out var result))
-            {
-                result = RsnAdminRestClient.TryGetServerProperties(server, year);
-                cache[server] = result;
-            }
-
-            if (result.Success)
-                return;
-
-            if (result.Kind == RsnAdminRestClient.AccessKind.Unavailable ||
-                result.Kind == RsnAdminRestClient.AccessKind.Unauthorized)
-            {
-                string message = result.Error ??
-                                 ("Сервер " + server + " недоступен.");
-                if (!blockers.Contains(message))
-                    blockers.Add(message);
-            }
-            else
-            {
-                Log("Не удалось получить свойства сервера " + server + ": " + result.Error, true);
-            }
-        }
-
-        private static void SplitRelativeModelPath(
-            string relative,
-            out string folder,
-            out string fileName)
-        {
-            string normalized = (relative ?? string.Empty).Trim().TrimStart('/', '\\').Replace('\\', '/');
-            int slash = normalized.LastIndexOf('/');
-            if (slash < 0)
-            {
-                folder = string.Empty;
-                fileName = normalized;
-                return;
-            }
-
-            folder = normalized.Substring(0, slash);
-            fileName = normalized.Substring(slash + 1);
         }
 
         private void ValidateLocalModelCopy(string localPath, string modelName)
@@ -1327,99 +1136,15 @@ namespace SP_CopyFromRSN.Services
         }
 
         /// <summary>
-        /// Для целевого RSN-пути проверяет, что родительская папка есть на сервере.
-        /// Revit не создаёт промежуточные папки сам — SaveAs тогда даёт невнятную
-        /// RevitServerInternalException.
-        /// </summary>
-        private void EnsureRsnTargetFolderExists(string targetPath)
-        {
-            if (!CopyFromRsnCsvIO.TrySplitRsnPath(targetPath, out string server, out string relativePath))
-                return;
-
-            string relative = NormalizeRelativeRsnPath(relativePath);
-            int lastSlash = relative.LastIndexOf('/');
-            if (lastSlash <= 0)
-                return;
-
-            string folderPath = relative.Substring(0, lastSlash);
-            if (!RsnAdminRestClient.TryGetMissingFolder(
-                    server,
-                    _application.VersionNumber,
-                    folderPath,
-                    out string? missingFolder,
-                    out string? checkError))
-            {
-                if (!string.IsNullOrWhiteSpace(checkError))
-                {
-                    if (checkError.IndexOf("Нет прав", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        throw new InvalidOperationException(
-                            checkError + "\nЦелевой файл: " + targetPath);
-                    }
-
-                    Log("Не удалось проверить папку на целевом RSN: " + checkError, true);
-                }
-
-                return;
-            }
-
-            if (string.IsNullOrWhiteSpace(missingFolder))
-                return;
-
-            throw new InvalidOperationException(
-                "На целевом Revit Server отсутствует папка:\n" +
-                missingFolder + "\n\n" +
-                "Создайте эту папку на сервере и повторите сохранение.\n" +
-                "Целевой файл: " + targetPath);
-        }
-
-        /// <summary>
-        /// Дополняет ошибку SaveAs на RSN явным указанием, если нет целевой папки.
+        /// Дополняет ошибку SaveAs на RSN типовыми причинами (без Admin REST).
         /// </summary>
         private Exception EnhanceTargetSaveException(string targetPath, Exception saveException)
         {
             if (IsFileSystemPath(targetPath) || !IsLikelyRevitServerSaveError(saveException))
                 return saveException;
 
-            string baseMessage = saveException.Message;
-            if (CopyFromRsnCsvIO.TrySplitRsnPath(targetPath, out string server, out string relativePath))
-            {
-                string relative = NormalizeRelativeRsnPath(relativePath);
-                int lastSlash = relative.LastIndexOf('/');
-                if (lastSlash > 0)
-                {
-                    string folderPath = relative.Substring(0, lastSlash);
-                    if (RsnAdminRestClient.TryGetMissingFolder(
-                            server,
-                            _application.VersionNumber,
-                            folderPath,
-                            out string? missingFolder,
-                            out string? checkError))
-                    {
-                        if (!string.IsNullOrWhiteSpace(missingFolder))
-                        {
-                            return new InvalidOperationException(
-                                "Не удалось сохранить модель на Revit Server: " + baseMessage +
-                                "\n\nНа целевом сервере отсутствует папка:\n" +
-                                missingFolder + "\n\n" +
-                                "Создайте эту папку на сервере и повторите.\n" +
-                                "Целевой файл: " + targetPath,
-                                saveException);
-                        }
-                    }
-                    else if (!string.IsNullOrWhiteSpace(checkError) &&
-                             checkError.IndexOf("Нет прав", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        return new InvalidOperationException(
-                            "Не удалось сохранить модель на Revit Server: " + baseMessage +
-                            "\n\n" + checkError + "\nЦелевой файл: " + targetPath,
-                            saveException);
-                    }
-                }
-            }
-
             return new InvalidOperationException(
-                "Не удалось сохранить модель на Revit Server: " + baseMessage + "\n\n" +
+                "Не удалось сохранить модель на Revit Server: " + saveException.Message + "\n\n" +
                 "Частая причина — отсутствует целевая папка на сервере, нет прав на запись " +
                 "или модель заблокирована. Проверьте путь:\n" + targetPath,
                 saveException);
@@ -1491,6 +1216,27 @@ namespace SP_CopyFromRSN.Services
         }
 
         private void Log(string message, bool isError = false) => _log(message, isError);
+
+        /// <summary>Версия сборки add-in, например «v1.1.9».</summary>
+        public static string GetPluginVersionLabel()
+        {
+            try
+            {
+                Version? version = Assembly.GetExecutingAssembly().GetName().Version;
+                if (version == null)
+                    return "v?";
+
+                // AssemblyVersion «1.1.9» → Version(1,1,9,0); хвост .0 не показываем.
+                if (version.Revision <= 0 && version.Build >= 0)
+                    return "v" + version.Major + "." + version.Minor + "." + version.Build;
+
+                return "v" + version.ToString();
+            }
+            catch
+            {
+                return "v?";
+            }
+        }
 
         public static void LogStatic(string folder, string message, bool isError = false)
         {
