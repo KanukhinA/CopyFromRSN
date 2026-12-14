@@ -1202,12 +1202,7 @@ namespace SP_CopyFromRSN.Services
         {
             try
             {
-                foreach (string file in Directory.GetFiles(
-                    _profile.LocalDownloadFolder, "CopyFiles2RSN_*.log"))
-                {
-                    if (File.GetLastWriteTime(file) < DateTime.Now.AddDays(-14))
-                        File.Delete(file);
-                }
+                CopyFromRsnLogger.DeleteOldLogs(_profile.LocalDownloadFolder, keepDays: 14);
             }
             catch (Exception exception)
             {
@@ -1238,18 +1233,8 @@ namespace SP_CopyFromRSN.Services
             }
         }
 
-        public static void LogStatic(string folder, string message, bool isError = false)
-        {
-            Directory.CreateDirectory(folder);
-            string filePath = Path.Combine(
-                folder, "CopyFiles2RSN_" + DateTime.Now.ToString("yyyy-MM-dd") + ".log");
-            string level = isError ? "ERROR" : "INFO";
-            File.AppendAllText(
-                filePath,
-                DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") +
-                " - " + level + " - " + message + Environment.NewLine,
-                Encoding.UTF8);
-        }
+        public static void LogStatic(string folder, string message, bool isError = false) =>
+            CopyFromRsnLogger.WriteOperation(folder, message, isError);
 
         private sealed class ModelCopyRow
         {

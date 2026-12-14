@@ -49,6 +49,7 @@ namespace SP_CopyFromRSN.UI
         private bool _suppressProfileSelectionLoad;
         private bool _isProfileRenameMode;
         private bool _isActiveConfiguration;
+        private List<string> _lastBatchSkipped = new List<string>();
 
         /// <summary>Имя профиля, загруженного с диска (для переименования и выбора из списка).</summary>
         public string LoadedProfileName => _loadedProfileName;
@@ -127,6 +128,8 @@ namespace SP_CopyFromRSN.UI
                 // копирование и логи могут идти в прежнюю папку.
                 if (CopyFromRsnRuntime.ActiveProfile != null)
                     CopyFromRsnRuntime.ActiveProfile.LocalDownloadFolder = value ?? string.Empty;
+
+                CopyFromRsnLogger.SetPreferredFolder(value);
             }
         }
 
@@ -307,12 +310,22 @@ namespace SP_CopyFromRSN.UI
             RefreshProfileList();
             LoadProfile(CopyFromRsnProfileStorage.LoadActiveProfile(_revitVersion).Name);
 
+            CopyFromRsnLogger.Initialize(_revitVersion);
+            CopyFromRsnLogger.SetPreferredFolder(LocalDownloadFolder);
+            CopyFromRsnLogger.Info(
+                "UI",
+                "ViewModel создан. " + AppVersionLabel + ", Revit " + _revitVersion +
+                ", загружен профиль «" + _loadedProfileName + "».");
+
             CopyFromRsnRuntime.StatusChanged += OnRuntimeStatusChanged;
             CopyFromRsnRuntime.RunCompleted += OnRunCompleted;
         }
 
         public void Detach()
         {
+            CopyFromRsnLogger.Info(
+                "UI",
+                "Detach окна: остановка таймера расписания, отписка от runtime-событий.");
             StopScheduleTimer();
             CopyFromRsnRuntime.StatusChanged -= OnRuntimeStatusChanged;
             CopyFromRsnRuntime.RunCompleted -= OnRunCompleted;
@@ -322,6 +335,7 @@ namespace SP_CopyFromRSN.UI
         public void AttachUiDispatcher(Dispatcher dispatcher)
         {
             _uiDispatcher = dispatcher;
+            CopyFromRsnLogger.TryRegisterDispatcherHandler();
             // Таймер расписания — на диспетчере окна (локальные часы ПК)
             StartScheduleTimer();
         }
@@ -343,6 +357,13 @@ namespace SP_CopyFromRSN.UI
             };
             _scheduleTimer.Tick += OnScheduleTimerTick;
             _scheduleTimer.Start();
+
+            CopyFromRsnProfile snapshot = BuildProfileFromUi();
+            CopyFromRsnLogger.Info(
+                "Schedule",
+                "Таймер расписания запущен (интервал " +
+                CopyFromRsnScheduleService.CheckIntervalValue.TotalSeconds.ToString("0") +
+                " с). " + CopyFromRsnScheduleService.FormatScheduleSummary(snapshot));
         }
 
         private void StopScheduleTimer()
@@ -353,19 +374,41 @@ namespace SP_CopyFromRSN.UI
             _scheduleTimer.Stop();
             _scheduleTimer.Tick -= OnScheduleTimerTick;
             _scheduleTimer = null;
+            CopyFromRsnLogger.Info("Schedule", "Таймер расписания остановлен.");
         }
 
         private void OnScheduleTimerTick(object? sender, EventArgs e)
         {
-            // Расписание только при включённом флаге и когда копирование не идёт
-            if (!ScheduleEnabled || IsBusy || CopyFromRsnRuntime.IsRunning)
-                return;
-
             try
             {
-                // Слот расписания берётся у открытого профиля (как настроено во вкладке).
                 CopyFromRsnProfile scheduleProfile = BuildProfileFromUi();
                 DateTime now = DateTime.Now; // локальное время компьютера
+
+                // Heartbeat даже при выключенном флаге — видно, что окно «живо»
+                CopyFromRsnLogger.ScheduleHeartbeat(
+                    "Проверка расписания " + now.ToString("yyyy-MM-dd HH:mm:ss") +
+                    ". IsBusy=" + IsBusy +
+                    ", Runtime.IsRunning=" + CopyFromRsnRuntime.IsRunning +
+                    ". " + CopyFromRsnScheduleService.FormatScheduleSummary(scheduleProfile));
+
+                // Расписание только при включённом флаге и когда копирование не идёт
+                if (!ScheduleEnabled)
+                    return;
+
+                if (IsBusy || CopyFromRsnRuntime.IsRunning)
+                {
+                    DateTime? busyDue = CopyFromRsnScheduleService.GetDueScheduledRun(now, scheduleProfile);
+                    if (busyDue.HasValue)
+                    {
+                        CopyFromRsnLogger.ScheduleSkipOnce(
+                            "ui-busy:" + busyDue.Value.ToString("O"),
+                            "Слот " + busyDue.Value.ToString("yyyy-MM-dd HH:mm") +
+                            " отложен: IsBusy=" + IsBusy +
+                            ", IsRunning=" + CopyFromRsnRuntime.IsRunning + ".");
+                    }
+
+                    return;
+                }
 
                 DateTime? due = CopyFromRsnScheduleService.GetDueScheduledRun(now, scheduleProfile);
                 if (!due.HasValue)
@@ -380,6 +423,17 @@ namespace SP_CopyFromRSN.UI
                 {
                     CopyFromRsnService.ValidateProfile(scheduleProfile);
                     profiles.Add(scheduleProfile);
+                    CopyFromRsnLogger.Info(
+                        "Schedule",
+                        "Активных конфигураций нет — для слота будет текущий профиль «" +
+                        scheduleProfile.Name + "».");
+                }
+                else
+                {
+                    CopyFromRsnLogger.Info(
+                        "Schedule",
+                        "Для слота собрано активных конфигураций: " + profiles.Count +
+                        (skipped.Count > 0 ? ", пропущено: " + skipped.Count : "") + ".");
                 }
 
                 string? message = CopyFromRsnScheduleService.TryRaiseDueRun(
@@ -388,17 +442,25 @@ namespace SP_CopyFromRSN.UI
                     return;
 
                 IsBusy = true;
+                _lastBatchSkipped = new List<string>(skipped);
                 string start = message;
                 if (skipped.Count > 0)
                     start += " Пропущено: " + skipped.Count + ".";
                 BeginConsoleSession(start);
                 foreach (string item in skipped)
+                {
                     AppendConsole(item, isError: true);
+                    CopyFromRsnService.LogStatic(
+                        scheduleProfile.LocalDownloadFolder,
+                        "Пропущена конфигурация — " + item,
+                        isError: true);
+                }
             }
             catch (Exception ex)
             {
                 // Показываем причину один раз на слот (без спама каждый тик — state ещё не записан,
                 // поэтому при постоянной ошибке валидации будет повторяться; это ожидаемо)
+                CopyFromRsnLogger.Error("Schedule", "Ошибка тика таймера расписания.", ex);
                 AppendConsole("Расписание: " + ex.Message, isError: true);
             }
         }
@@ -693,7 +755,11 @@ namespace SP_CopyFromRSN.UI
                 SaveProfile();
 
                 IsBusy = true;
+                _lastBatchSkipped.Clear();
                 BeginConsoleSession("Запуск текущей конфигурации «" + profile.Name + "»...");
+                CopyFromRsnLogger.Info(
+                    "UI",
+                    "Ручной запуск текущей конфигурации «" + profile.Name + "».");
 
                 // ExternalEvent работает независимо от окна (окно безмодальное)
                 CopyFromRsnApp.RaiseCopy(profile);
@@ -701,6 +767,7 @@ namespace SP_CopyFromRSN.UI
             catch (Exception ex)
             {
                 IsBusy = false;
+                CopyFromRsnLogger.Error("UI", "Ошибка ручного запуска текущей конфигурации.", ex);
                 AppendConsole(ex.Message, isError: true);
             }
         }
@@ -720,24 +787,37 @@ namespace SP_CopyFromRSN.UI
                         ? "Активные конфигурации не прошли проверку:\n" + string.Join("\n", skipped)
                         : "Нет активных конфигураций. Отметьте галочку «Активная конфигурация» и сохраните профили.";
                     MessageBox.Show(hint, "SP CopyFromRSN");
+                    CopyFromRsnLogger.Warning("UI", hint.Replace(Environment.NewLine, " | "));
                     AppendConsole(hint, isError: true);
                     return;
                 }
 
                 IsBusy = true;
+                _lastBatchSkipped = new List<string>(skipped);
                 string start =
                     "Запуск активных конфигураций (" + profiles.Count + ")...";
                 if (skipped.Count > 0)
                     start += " Пропущено: " + skipped.Count + ".";
                 BeginConsoleSession(start);
                 foreach (string item in skipped)
+                {
                     AppendConsole(item, isError: true);
+                    CopyFromRsnService.LogStatic(
+                        LocalDownloadFolder,
+                        "Пропущена конфигурация — " + item,
+                        isError: true);
+                }
 
+                CopyFromRsnLogger.Info(
+                    "UI",
+                    "Ручной запуск активных конфигураций: " + profiles.Count +
+                    ", пропущено: " + skipped.Count + ".");
                 CopyFromRsnApp.RaiseCopy(profiles);
             }
             catch (Exception ex)
             {
                 IsBusy = false;
+                CopyFromRsnLogger.Error("UI", "Ошибка ручного запуска активных конфигураций.", ex);
                 AppendConsole(ex.Message, isError: true);
             }
         }
@@ -750,33 +830,65 @@ namespace SP_CopyFromRSN.UI
         {
             skipped = new List<string>();
             var profiles = new List<CopyFromRsnProfile>();
+            var diagnostics = new List<string>();
             CopyFromRsnProfile current = BuildProfileFromUi();
             bool currentConsidered = false;
 
-            foreach (string name in CopyFromRsnProfileStorage.ListProfileNames(_revitVersion))
+            string openMatchKey = !string.IsNullOrWhiteSpace(_loadedProfileName)
+                ? _loadedProfileName.Trim()
+                : (current.Name ?? string.Empty).Trim();
+
+            List<CopyFromRsnProfileStorage.ProfileFileEntry> files =
+                CopyFromRsnProfileStorage.ListProfileFiles(_revitVersion);
+
+            foreach (CopyFromRsnProfileStorage.ProfileFileEntry entry in files)
             {
+                string name = entry.Name;
                 bool isOpenProfile =
-                    string.Equals(name, _loadedProfileName, StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(name, current.Name, StringComparison.OrdinalIgnoreCase);
+                    !currentConsidered &&
+                    !string.IsNullOrWhiteSpace(openMatchKey) &&
+                    string.Equals(name.Trim(), openMatchKey, StringComparison.OrdinalIgnoreCase);
 
-                CopyFromRsnProfile profile = isOpenProfile
-                    ? current
-                    : CopyFromRsnProfileStorage.LoadProfile(_revitVersion, name);
-
+                CopyFromRsnProfile profile;
                 if (isOpenProfile)
+                {
                     currentConsidered = true;
+                    profile = current;
+                }
+                else
+                {
+                    if (!CopyFromRsnProfileStorage.TryLoadProfileFromFile(
+                            entry.FilePath,
+                            _revitVersion,
+                            out CopyFromRsnProfile? loaded,
+                            out string? loadError) ||
+                        loaded == null)
+                    {
+                        string reason = "«" + name + "»: " + (loadError ?? "ошибка чтения файла профиля.");
+                        skipped.Add(reason);
+                        diagnostics.Add("«" + name + "»=ошибка загрузки (" + (loadError ?? "?") + ")");
+                        continue;
+                    }
+
+                    profile = loaded;
+                }
 
                 if (!profile.IsActiveConfiguration)
+                {
+                    diagnostics.Add("«" + name + "»=неактивен" + (isOpenProfile ? " [UI]" : ""));
                     continue;
+                }
 
                 try
                 {
                     CopyFromRsnService.ValidateProfile(profile);
                     profiles.Add(profile);
+                    diagnostics.Add("«" + profile.Name + "»=АКТИВЕН" + (isOpenProfile ? " [UI]" : ""));
                 }
                 catch (Exception ex)
                 {
                     skipped.Add("«" + profile.Name + "»: " + ex.Message);
+                    diagnostics.Add("«" + profile.Name + "»=пропущен (" + ex.Message + ")");
                 }
             }
 
@@ -787,12 +899,23 @@ namespace SP_CopyFromRSN.UI
                 {
                     CopyFromRsnService.ValidateProfile(current);
                     profiles.Add(current);
+                    diagnostics.Add("«" + current.Name + "»=АКТИВЕН [новый UI]");
                 }
                 catch (Exception ex)
                 {
                     skipped.Add("«" + current.Name + "»: " + ex.Message);
+                    diagnostics.Add("«" + current.Name + "»=пропущен [новый UI] (" + ex.Message + ")");
                 }
             }
+
+            CopyFromRsnLogger.Info(
+                "Profiles",
+                "Сбор активных конфигураций (папка " +
+                CopyFromRsnProfileStorage.GetConfigsFolder(_revitVersion) +
+                ", файлов=" + files.Count +
+                ", активных=" + profiles.Count +
+                ", пропущено=" + skipped.Count + "): " +
+                (diagnostics.Count > 0 ? string.Join("; ", diagnostics) : "(нет профилей)") + ".");
 
             return profiles;
         }
@@ -855,14 +978,35 @@ namespace SP_CopyFromRSN.UI
                     : LocalDownloadFolder.Trim();
 
                 Directory.CreateDirectory(folder);
+                string sessionFolder = CopyFromRsnLogger.GetSessionLogsFolder();
+                Directory.CreateDirectory(sessionFolder);
+
                 Process.Start(new ProcessStartInfo
                 {
                     FileName = folder,
                     UseShellExecute = true
                 });
+
+                // Сессионный журнал (старт/закрытие/расписание/краши) — отдельно в AppData
+                if (!string.Equals(
+                        Path.GetFullPath(folder).TrimEnd('\\', '/'),
+                        Path.GetFullPath(sessionFolder).TrimEnd('\\', '/'),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = sessionFolder,
+                        UseShellExecute = true
+                    });
+                }
+
+                CopyFromRsnLogger.Info(
+                    "UI",
+                    "Открыты папки логов: работа=" + folder + ", сессия=" + sessionFolder);
             }
             catch (Exception ex)
             {
+                CopyFromRsnLogger.Error("UI", "Не удалось открыть папку логов.", ex);
                 AppendConsole("Не удалось открыть папку логов: " + ex.Message, isError: true);
             }
         }
@@ -1090,13 +1234,29 @@ namespace SP_CopyFromRSN.UI
             {
                 IsBusy = false;
                 // Итог Execute уже содержит блок «Ошибки: …» — показываем его целиком.
-                StatusText = result ?? string.Empty;
+                string finalStatus = result ?? string.Empty;
                 if (isError &&
-                    StatusText.IndexOf("ERROR:", StringComparison.Ordinal) < 0 &&
-                    StatusText.IndexOf("Ошибки:", StringComparison.Ordinal) < 0)
+                    finalStatus.IndexOf("ERROR:", StringComparison.Ordinal) < 0 &&
+                    finalStatus.IndexOf("Ошибки:", StringComparison.Ordinal) < 0)
                 {
-                    StatusText = "ERROR: " + StatusText;
+                    finalStatus = "ERROR: " + finalStatus;
                 }
+
+                if (_lastBatchSkipped.Count > 0)
+                {
+                    finalStatus +=
+                        Environment.NewLine + Environment.NewLine +
+                        "Пропущенные конфигурации (" + _lastBatchSkipped.Count + "):" +
+                        Environment.NewLine + string.Join(Environment.NewLine, _lastBatchSkipped);
+                    _lastBatchSkipped.Clear();
+                }
+
+                StatusText = finalStatus;
+
+                CopyFromRsnLogger.Write(
+                    isError ? CopyFromRsnLogger.Level.Error : CopyFromRsnLogger.Level.Info,
+                    "UI",
+                    "RunCompleted: " + (StatusText ?? string.Empty).Replace(Environment.NewLine, " | "));
 
                 CopyStatusCommand.NotifyCanExecuteChanged();
             });

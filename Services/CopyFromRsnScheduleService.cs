@@ -64,6 +64,28 @@ namespace SP_CopyFromRSN.Services
             return due;
         }
 
+        /// <summary>Краткое описание настроек расписания для журнала.</summary>
+        public static string FormatScheduleSummary(CopyFromRsnProfile profile)
+        {
+            if (profile == null)
+                return "профиль=null";
+
+            string days = profile.WeekDays.Count == 0
+                ? "(нет дней)"
+                : string.Join(",", profile.WeekDays.OrderBy(d => d == 0 ? 7 : d));
+            string times = profile.RunTimes.Count == 0
+                ? "(нет времени)"
+                : string.Join(",", profile.RunTimes);
+            DateTime last = ReadLastScheduledRun(profile);
+
+            return "профиль «" + profile.Name + "», enabled=" + profile.ScheduleEnabled +
+                   ", дни=[" + days + "], времена=[" + times + "]" +
+                   ", lastRun=" + (last == DateTime.MinValue
+                       ? "(нет)"
+                       : last.ToString("yyyy-MM-dd HH:mm:ss")) +
+                   ", папка=" + profile.LocalDownloadFolder;
+        }
+
         /// <summary>
         /// Если есть просроченный (в пределах MaxLateness) слот — ставит копирование в очередь.
         /// Время — локальные часы компьютера (DateTime.Now).
@@ -86,40 +108,77 @@ namespace SP_CopyFromRSN.Services
                 return null;
 
             if (CopyFromRsnRuntime.IsRunning)
+            {
+                CopyFromRsnLogger.ScheduleSkipOnce(
+                    "busy",
+                    "Слот не запущен: копирование уже выполняется. " + FormatScheduleSummary(scheduleProfile));
                 return null;
+            }
 
             DateTime? due = GetDueScheduledRun(now, scheduleProfile);
             if (!due.HasValue)
                 return null;
 
-            if (ReadLastScheduledRun(scheduleProfile) >= due.Value)
+            DateTime lastRun = ReadLastScheduledRun(scheduleProfile);
+            if (lastRun >= due.Value)
+            {
+                CopyFromRsnLogger.ScheduleSkipOnce(
+                    "done:" + due.Value.ToString("O"),
+                    "Слот " + due.Value.ToString("yyyy-MM-dd HH:mm") +
+                    " уже отмечен (lastRun=" + lastRun.ToString("yyyy-MM-dd HH:mm:ss") + ").");
                 return null;
+            }
 
             IReadOnlyList<CopyFromRsnProfile> batch =
                 profilesToRun != null && profilesToRun.Count > 0
                     ? profilesToRun
                     : new[] { scheduleProfile };
 
+            string names = string.Join(", ", batch.Select(p =>
+                "«" + (string.IsNullOrWhiteSpace(p.Name) ? "?" : p.Name) + "»"));
+
             string message =
                 "SP CopyFromRSN " + CopyFromRsnService.GetPluginVersionLabel() +
                 ". Запуск по расписанию " + due.Value.ToString("yyyy-MM-dd HH:mm") +
-                " (время компьютера).";
+                " (время компьютера " + now.ToString("yyyy-MM-dd HH:mm:ss") + ").";
             if (batch.Count > 1)
                 message += " Активных конфигураций: " + batch.Count + ".";
+
+            CopyFromRsnLogger.Info(
+                "Schedule",
+                "Постановка запуска по календарю: слот=" + due.Value.ToString("yyyy-MM-dd HH:mm") +
+                ", опоздание=" + (now - due.Value).TotalSeconds.ToString("0") + " с" +
+                ", пакет=[" + names + "]. " + FormatScheduleSummary(scheduleProfile));
 
             try
             {
                 CopyFromRsnRuntime.RaiseCopy(batch);
             }
-            catch (InvalidOperationException)
+            catch (InvalidOperationException ex)
             {
                 // ExternalEvent ещё не готов — повторим на следующем тике таймера
+                CopyFromRsnLogger.Warning(
+                    "Schedule",
+                    "Не удалось поставить слот в очередь (повторим): " + ex.Message);
+                return null;
+            }
+            catch (Exception ex)
+            {
+                CopyFromRsnLogger.Error(
+                    "Schedule",
+                    "Ошибка постановки слота " + due.Value.ToString("yyyy-MM-dd HH:mm") + ".",
+                    ex);
                 return null;
             }
 
             // State пишем только после успешной постановки в очередь, иначе слот «сгорает»
             WriteLastScheduledRun(scheduleProfile, due.Value);
+            CopyFromRsnLogger.ResetScheduleSkipThrottle();
             CopyFromRsnService.LogStatic(scheduleProfile.LocalDownloadFolder, message);
+            CopyFromRsnLogger.Info(
+                "Schedule",
+                "Слот " + due.Value.ToString("yyyy-MM-dd HH:mm") +
+                " записан в state, копирование поставлено в очередь.");
             return message;
         }
 
@@ -163,8 +222,11 @@ namespace SP_CopyFromRSN.Services
 
                 return DateTime.TryParse(text, out result) ? result : DateTime.MinValue;
             }
-            catch
+            catch (Exception ex)
             {
+                CopyFromRsnLogger.Warning(
+                    "Schedule",
+                    "Не удалось прочитать state-файл расписания: " + ex.Message);
                 return DateTime.MinValue;
             }
         }
@@ -176,10 +238,17 @@ namespace SP_CopyFromRSN.Services
                 string path = CopyFromRsnProfileStorage.GetStateFilePath(profile);
                 Directory.CreateDirectory(Path.GetDirectoryName(path) ?? profile.LocalDownloadFolder);
                 File.WriteAllText(path, value.ToString("O", CultureInfo.InvariantCulture));
+                CopyFromRsnLogger.Info(
+                    "Schedule",
+                    "State расписания обновлён: " + path + " = " +
+                    value.ToString("yyyy-MM-dd HH:mm:ss"));
             }
-            catch
+            catch (Exception ex)
             {
-                // Состояние расписания не критично для работы
+                CopyFromRsnLogger.Error(
+                    "Schedule",
+                    "Не удалось записать state-файл расписания.",
+                    ex);
             }
         }
     }

@@ -6,6 +6,7 @@ using System.Windows.Media.Imaging;
 using Autodesk.Revit.UI;
 using SP_CopyFromRSN.Models;
 using SP_CopyFromRSN.Revit;
+using SP_CopyFromRSN.Services;
 
 namespace SP_CopyFromRSN.App
 {
@@ -16,17 +17,39 @@ namespace SP_CopyFromRSN.App
         {
             try
             {
-                CopyFromRsnRuntime.RevitVersion = application.ControlledApplication.VersionNumber;
+                string revitVersion = application.ControlledApplication.VersionNumber;
+                CopyFromRsnRuntime.RevitVersion = revitVersion;
+                CopyFromRsnLogger.Initialize(revitVersion);
                 CopyFromRsnRuntime.ReloadActiveProfile();
+                CopyFromRsnLogger.SetPreferredFolder(
+                    CopyFromRsnRuntime.ActiveProfile?.LocalDownloadFolder);
                 CopyFromRsnRuntime.EnsureExternalEvent();
 
                 RegisterRibbon(application);
                 CopyFromRsnOpenWarningSuppression.Attach(application);
 
+                CopyFromRsnLogger.Info(
+                    "Lifecycle",
+                    "OnStartup: add-in " + CopyFromRsnService.GetPluginVersionLabel() +
+                    ", Revit " + revitVersion +
+                    ", сессионный лог: " + CopyFromRsnLogger.GetSessionLogsFolder() +
+                    ", профиль «" + (CopyFromRsnRuntime.ActiveProfile?.Name ?? "?") + "»" +
+                    ", папка загрузки: " +
+                    (CopyFromRsnRuntime.ActiveProfile?.LocalDownloadFolder ?? "(не задана)") + ".");
+
                 return Result.Succeeded;
             }
             catch (Exception ex)
             {
+                try
+                {
+                    CopyFromRsnLogger.Fatal("Lifecycle", "Ошибка OnStartup.", ex);
+                }
+                catch
+                {
+                    // ignore
+                }
+
                 TaskDialog.Show("SP CopyFromRSN", "Ошибка запуска: " + ex.Message);
                 return Result.Failed;
             }
@@ -34,6 +57,15 @@ namespace SP_CopyFromRSN.App
 
         public Result OnShutdown(UIControlledApplication application)
         {
+            try
+            {
+                CopyFromRsnLogger.Info("Lifecycle", "OnShutdown: выгрузка add-in.");
+            }
+            catch
+            {
+                // ignore
+            }
+
             CopyFromRsnOpenWarningSuppression.Detach(application);
             return Result.Succeeded;
         }

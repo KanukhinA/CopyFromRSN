@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using Autodesk.Revit.UI;
 using SP_CopyFromRSN.Models;
 using SP_CopyFromRSN.Services;
@@ -36,6 +37,7 @@ namespace SP_CopyFromRSN.Revit
         public static void ReloadActiveProfile()
         {
             ActiveProfile = CopyFromRsnProfileStorage.LoadActiveProfile(RevitVersion);
+            CopyFromRsnLogger.SetPreferredFolder(ActiveProfile?.LocalDownloadFolder);
         }
 
         /// <summary>
@@ -72,6 +74,13 @@ namespace SP_CopyFromRSN.Revit
                 if (IsRunning)
                     throw new InvalidOperationException("Копирование уже выполняется.");
 
+                string names = string.Join(", ", profiles.Select(p =>
+                    "«" + (string.IsNullOrWhiteSpace(p.Name) ? "?" : p.Name) + "»"));
+                CopyFromRsnLogger.Info(
+                    "Copy",
+                    "Постановка в очередь ExternalEvent: " + profiles.Count +
+                    " конфигураций: " + names + ".");
+
                 _handler.RequestRun(profiles);
                 _externalEvent.Raise();
             }
@@ -99,6 +108,12 @@ namespace SP_CopyFromRSN.Revit
             IsRunning = true;
             var summaries = new List<string>();
             bool anyError = false;
+            DateTime batchStarted = DateTime.Now;
+
+            CopyFromRsnLogger.Info(
+                "Copy",
+                "Старт пакетного копирования: " + profiles.Count + " конфигураций, Revit " +
+                (app.Application?.VersionNumber ?? RevitVersion) + ".");
 
             try
             {
@@ -116,6 +131,10 @@ namespace SP_CopyFromRSN.Revit
                     {
                         string result = ExecuteCopyCore(app, profile);
                         summaries.Add("«" + label + "»: " + result);
+                        CopyFromRsnLogger.Info(
+                            "Copy",
+                            "Конфигурация «" + label + "» завершена: " +
+                            result.Replace(Environment.NewLine, " | "));
                     }
                     catch (Exception exception)
                     {
@@ -125,6 +144,10 @@ namespace SP_CopyFromRSN.Revit
                             error = error.Substring("Ошибка: ".Length);
 
                         summaries.Add("«" + label + "»: ошибка — " + error);
+                        CopyFromRsnLogger.Error(
+                            "Copy",
+                            "Конфигурация «" + label + "» завершилась с ошибкой.",
+                            exception);
                         try
                         {
                             CopyFromRsnService.LogStatic(
@@ -148,6 +171,14 @@ namespace SP_CopyFromRSN.Revit
                     combined = "Пакетный запуск с ошибками (" + profiles.Count + "):\n" +
                                string.Join("\n", summaries);
 
+                TimeSpan elapsed = DateTime.Now - batchStarted;
+                CopyFromRsnLogger.Write(
+                    anyError ? CopyFromRsnLogger.Level.Error : CopyFromRsnLogger.Level.Info,
+                    "Copy",
+                    "Пакет завершён за " + elapsed.TotalSeconds.ToString("0.0") +
+                    " с, ошибок: " + (anyError ? "да" : "нет") + ". " +
+                    combined.Replace(Environment.NewLine, " | "));
+
                 RaiseRunCompleted(combined, anyError);
                 if (anyError && profiles.Count == 1)
                     throw new InvalidOperationException(combined);
@@ -162,6 +193,17 @@ namespace SP_CopyFromRSN.Revit
 
         private static string ExecuteCopyCore(UIApplication app, CopyFromRsnProfile profile)
         {
+            CopyFromRsnLogger.SetPreferredFolder(profile.LocalDownloadFolder);
+            CopyFromRsnLogger.Info(
+                "Copy",
+                "Конфигурация «" + profile.Name + "»: моделей=" + profile.Models.Count +
+                ", связей=" + profile.Links.Count +
+                ", RepathLinks=" + profile.RepathLinks +
+                ", SuppressOpenWarnings=" + profile.SuppressOpenWarnings +
+                ", ScheduleEnabled=" + profile.ScheduleEnabled +
+                ", папка=" + profile.LocalDownloadFolder +
+                ", tool=" + profile.RevitServerToolPath + ".");
+
             RaiseStatus("Выполняется копирование моделей («" + profile.Name + "»)...");
 
             var service = new CopyFromRsnService(

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Autodesk.Revit.UI;
 using SP_CopyFromRSN.Models;
+using SP_CopyFromRSN.Services;
 
 namespace SP_CopyFromRSN.Revit
 {
@@ -36,16 +37,29 @@ namespace SP_CopyFromRSN.Revit
             }
 
             if (profiles.Count == 0)
+            {
+                CopyFromRsnLogger.Warning(
+                    "ExternalEvent",
+                    "Execute вызван без ожидающих профилей.");
                 return;
+            }
+
+            CopyFromRsnLogger.Info(
+                "ExternalEvent",
+                "Execute: запуск " + profiles.Count + " конфигураций на потоке Revit.");
 
             try
             {
                 // Пакет из одного или нескольких профилей — в одном вызове ExternalEvent
                 CopyFromRsnRuntime.ExecuteCopyBatch(app, profiles);
             }
-            catch
+            catch (Exception ex)
             {
-                // Сообщение уже передано через RaiseRunCompleted
+                // Сообщение уже передано через RaiseRunCompleted; дублируем в журнал на случай сбоя UI
+                CopyFromRsnLogger.Error(
+                    "ExternalEvent",
+                    "Execute завершился исключением (уже отражено в RunCompleted).",
+                    ex);
             }
         }
 
